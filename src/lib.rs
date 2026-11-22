@@ -260,7 +260,10 @@ fn unversioned_leaf_script_from_witness(witness: &Witness) -> Option<&Script> {
 }
 
 pub fn main() {
-  env_logger::init();
+  // Without RUST_LOG, show errors from everything and warnings from ord itself,
+  // e.g. block fetch retries, which can be an early sign of a hardware problem.
+  env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error,ord=warn"))
+    .init();
 
   ctrlc::set_handler(move || {
     if SHUTTING_DOWN.fetch_or(true, atomic::Ordering::Relaxed) {
