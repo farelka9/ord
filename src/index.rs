@@ -2808,6 +2808,64 @@ mod tests {
   }
 
   #[test]
+  fn zero_value_op_return_outputs_are_not_indexed() {
+    let context = Context::builder().arg("--index-sats").build();
+
+    context.mine_blocks(1);
+
+    let txid = context.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, Default::default())],
+      op_return: Some(
+        script::Builder::new()
+          .push_opcode(opcodes::all::OP_RETURN)
+          .into_script(),
+      ),
+      ..default()
+    });
+
+    context.mine_blocks(1);
+
+    assert!(
+      context
+        .index
+        .contains_output(&OutPoint::new(txid, 0))
+        .unwrap()
+    );
+    assert!(
+      !context
+        .index
+        .contains_output(&OutPoint::new(txid, 1))
+        .unwrap()
+    );
+  }
+
+  #[test]
+  fn op_return_outputs_with_value_are_indexed() {
+    let context = Context::builder().arg("--index-sats").build();
+
+    context.mine_blocks(1);
+
+    let txid = context.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, Default::default())],
+      output_values: &[50 * COIN_VALUE - 1000],
+      op_return: Some(
+        script::Builder::new()
+          .push_opcode(opcodes::all::OP_RETURN)
+          .into_script(),
+      ),
+      op_return_value: Some(1000),
+      ..default()
+    });
+
+    context.mine_blocks(1);
+
+    assert_eq!(
+      context.index.list(OutPoint::new(txid, 1)).unwrap().unwrap(),
+      &[(100 * COIN_VALUE - 1000, 100 * COIN_VALUE)],
+    );
+  }
+
+  #[test]
   fn list_split_ranges_are_tracked_correctly() {
     let context = Context::builder().arg("--index-sats").build();
 

@@ -657,6 +657,20 @@ impl Updater<'_> {
       }
 
       for (vout, output_utxo_entry) in output_utxo_entries.into_iter().enumerate() {
+        // Zero-value OP_RETURN outputs can never be spent and carry no sats or
+        // inscriptions, so there is nothing to track for them.
+        let txout = &tx.output[vout];
+        if txout.value.to_sat() == 0
+          && txout.script_pubkey.is_op_return()
+          && (!self.index.index_inscriptions
+            || output_utxo_entry
+              .parse(self.index)
+              .parse_inscriptions()
+              .is_empty())
+        {
+          continue;
+        }
+
         let vout = u32::try_from(vout).unwrap();
         utxo_cache.insert(OutPoint { txid: *txid, vout }, output_utxo_entry);
       }
