@@ -846,28 +846,69 @@ impl Updater<'_> {
       let mut script_pubkey_to_outpoint = wtx.open_multimap_table(SCRIPT_PUBKEY_TO_OUTPOINT)?;
       let mut sequence_number_to_satpoint = wtx.open_table(SEQUENCE_NUMBER_TO_SATPOINT)?;
 
-      for (outpoint, mut utxo_entry) in utxo_cache {
+      // Insert in key order, which touches fewer B-tree pages than the
+      // HashMap's random order.
+      let mut sorted_entries = utxo_cache
+        .into_iter()
+        .map(|(outpoint, utxo_entry)| (outpoint.store(), outpoint, utxo_entry))
+        .collect::<Vec<_>>();
+      sorted_entries.sort_unstable_by_key(|a| a.0);
+
+      let mut utxo_inserts = Vec::with_capacity(sorted_entries.len());
+      let mut script_inserts = Vec::new();
+      let mut satpoint_inserts = Vec::new();
+
+      for (outpoint_key, outpoint, mut utxo_entry) in sorted_entries {
         if Index::is_special_outpoint(outpoint)
-          && let Some(old_entry) = outpoint_to_utxo_entry.get(&outpoint.store())?
+          && let Some(old_entry) = outpoint_to_utxo_entry.get(&outpoint_key)?
         {
           utxo_entry = UtxoEntryBuf::merged(old_entry.value(), &utxo_entry, self.index);
         }
 
-        outpoint_to_utxo_entry.insert(&outpoint.store(), utxo_entry.as_ref())?;
-
-        let utxo_entry = utxo_entry.parse(self.index);
-        if self.index.index_addresses {
-          let script_pubkey = utxo_entry.script_pubkey();
-          script_pubkey_to_outpoint.insert(script_pubkey, &outpoint.store())?;
-        }
-
-        if self.index.index_inscriptions {
-          for (sequence_number, offset) in utxo_entry.parse_inscriptions() {
-            let satpoint = SatPoint { outpoint, offset };
-            sequence_number_to_satpoint.insert(sequence_number, &satpoint.store())?;
+        {
+          let parsed = utxo_entry.parse(self.index);
+          if self.index.index_addresses {
+            script_inserts.push((parsed.script_pubkey().to_vec(), outpoint_key));
+          }
+          if self.index.index_inscriptions {
+            for (sequence_number, offset) in parsed.parse_inscriptions() {
+              satpoint_inserts.push((sequence_number, SatPoint { outpoint, offset }.store()));
+            }
           }
         }
+
+        utxo_inserts.push((outpoint_key, utxo_entry));
       }
+
+      script_inserts.sort_unstable();
+      satpoint_inserts.sort_unstable_by_key(|(sequence_number, _)| *sequence_number);
+
+      // Since redb 4.2, writes to separate tables of one write transaction
+      // from multiple threads scale with the number of threads.
+      std::thread::scope(|scope| -> Result {
+        let utxo_handle = scope.spawn(|| -> Result {
+          for (outpoint_key, utxo_entry) in &utxo_inserts {
+            outpoint_to_utxo_entry.insert(outpoint_key, utxo_entry.as_ref())?;
+          }
+          Ok(())
+        });
+
+        let satpoint_handle = scope.spawn(|| -> Result {
+          for (sequence_number, satpoint) in &satpoint_inserts {
+            sequence_number_to_satpoint.insert(sequence_number, satpoint)?;
+          }
+          Ok(())
+        });
+
+        for (script_pubkey, outpoint_key) in &script_inserts {
+          script_pubkey_to_outpoint.insert(script_pubkey.as_slice(), outpoint_key)?;
+        }
+
+        utxo_handle.join().unwrap()?;
+        satpoint_handle.join().unwrap()?;
+
+        Ok(())
+      })?;
     }
 
     Index::increment_statistic(&wtx, Statistic::OutputsTraversed, self.outputs_traversed)?;
