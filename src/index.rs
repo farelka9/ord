@@ -578,23 +578,43 @@ impl Index {
   }
 
   pub fn info(&self) -> Result<Info> {
-    let stats = self.database.begin_write()?.stats()?;
-
     let rtx = self.database.begin_read()?;
 
-    let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
+    // Walk each table on its own thread while this thread walks the whole
+    // database. A single thread walking the B-trees waits on one page read
+    // at a time, leaving the CPU and the disk mostly idle.
+    let (stats, mut tables) = std::thread::scope(|scope| -> Result<_> {
+      let mut workers = Vec::new();
 
-    for handle in rtx.list_tables()? {
-      let name = handle.name().into();
-      let stats = rtx.open_untyped_table(handle)?.stats()?;
-      tables.insert(name, stats.into());
-    }
+      for handle in rtx.list_tables()? {
+        let rtx = &rtx;
+        workers.push(scope.spawn(move || -> Result<(String, TableInfo)> {
+          let name = handle.name().to_string();
+          let stats = rtx.open_untyped_table(handle)?.stats()?;
+          Ok((name, stats.into()))
+        }));
+      }
 
-    for handle in rtx.list_multimap_tables()? {
-      let name = handle.name().into();
-      let stats = rtx.open_untyped_multimap_table(handle)?.stats()?;
-      tables.insert(name, stats.into());
-    }
+      for handle in rtx.list_multimap_tables()? {
+        let rtx = &rtx;
+        workers.push(scope.spawn(move || -> Result<(String, TableInfo)> {
+          let name = handle.name().to_string();
+          let stats = rtx.open_untyped_multimap_table(handle)?.stats()?;
+          Ok((name, stats.into()))
+        }));
+      }
+
+      let stats = self.database.begin_write()?.stats()?;
+
+      let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
+
+      for worker in workers {
+        let (name, table_info) = worker.join().unwrap()?;
+        tables.insert(name, table_info);
+      }
+
+      Ok((stats, tables))
+    })?;
 
     for table in rtx.list_tables()? {
       assert!(tables.contains_key(table.name()));
